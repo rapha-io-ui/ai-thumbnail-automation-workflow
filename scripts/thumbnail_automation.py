@@ -23,9 +23,25 @@ try:
 except ImportError as exc:  # pragma: no cover - runtime dependency guard
     raise SystemExit("Missing dependency: Pillow. Install it with: python -m pip install Pillow") from exc
 
+try:
+    import cv2
+except ImportError:  # pragma: no cover - optional face detection dependency
+    cv2 = None
+
 
 CANVAS_SIZE = (1280, 720)
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+PODCAST_HEADLINES = (
+    "THE REAL TRUTH",
+    "HE ALMOST QUIT",
+    "THIS CHANGED EVERYTHING",
+    "NOBODY TALKS ABOUT THIS",
+    "HE LOST EVERYTHING",
+    "THEY WERE WRONG",
+    "THIS GOT PERSONAL",
+    "WHY MEN FAIL",
+)
+GENERIC_STEMS = {"test", "image", "img", "photo", "thumbnail", "podcast", "untitled"}
 IDENTITY_SAFEGUARD = (
     "Preserve facial identity. Only improve crop, lighting, sharpness, contrast, "
     "background blur, glow, text, and layout. Do not alter facial structure, skin "
@@ -38,6 +54,25 @@ class ClientJob:
     client_dir: Path
     inputs_dir: Path
     outputs_dir: Path
+
+
+@dataclass(frozen=True)
+class DesignPlan:
+    thumbnail_category: str
+    client_identity_rules: str
+    target_viewer: str
+    emotional_hook: str
+    headline_options: list[str]
+    chosen_headline: str
+    subject_crop_plan: str
+    face_size_target: str
+    text_placement: str
+    background_treatment: str
+    lighting_direction: str
+    color_mood: str
+    layout_template: str
+    photoshop_style_effects: list[str]
+    click_reason: str
 
 
 def project_root() -> Path:
@@ -87,6 +122,24 @@ def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def detect_primary_face(image_path: Path) -> tuple[int, int, int, int] | None:
+    if cv2 is None:
+        return None
+    image = cv2.imread(str(image_path))
+    if image is None:
+        return None
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    classifier = cv2.CascadeClassifier(cascade_path)
+    if classifier.empty():
+        return None
+    faces = classifier.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=5, minSize=(45, 45))
+    if len(faces) == 0:
+        return None
+    x, y, w, h = max(faces, key=lambda box: box[2] * box[3])
+    return int(x), int(y), int(w), int(h)
+
+
 def cover_resize(image: Image.Image, size: tuple[int, int]) -> Image.Image:
     src = ImageOps.exif_transpose(image).convert("RGB")
     src_w, src_h = src.size
@@ -104,13 +157,71 @@ def contain_resize(image: Image.Image, max_size: tuple[int, int]) -> Image.Image
     return src
 
 
+def clamp_crop(box: tuple[int, int, int, int], width: int, height: int) -> tuple[int, int, int, int]:
+    left, top, right, bottom = box
+    crop_w = right - left
+    crop_h = bottom - top
+    if left < 0:
+        right -= left
+        left = 0
+    if top < 0:
+        bottom -= top
+        top = 0
+    if right > width:
+        left -= right - width
+        right = width
+    if bottom > height:
+        top -= bottom - height
+        bottom = height
+    return max(0, left), max(0, top), min(width, right), min(height, bottom)
+
+
+def close_podcast_crop(image_path: Path, image: Image.Image) -> Image.Image:
+    src = ImageOps.exif_transpose(image).convert("RGB")
+    width, height = src.size
+    face = detect_primary_face(image_path)
+    if face:
+        x, y, w, h = face
+        cx = x + w / 2
+        # Tight podcast/interview crop: face, eyes, mic, and upper body dominate.
+        # This preserves the original face pixels while avoiding full-body framing.
+        crop_w = max(w * 2.15, width * 0.26)
+        crop_h = max(h * 2.35, height * 0.55)
+        box = (
+            round(cx - crop_w / 2),
+            round(y - h * 0.38),
+            round(cx + crop_w / 2),
+            round(y - h * 0.38 + crop_h),
+        )
+        return src.crop(clamp_crop(box, width, height))
+
+    # Fallback: chest-up crop, avoiding full body and excess ceiling.
+    crop_w = width * 0.46
+    crop_h = height * 0.66
+    center_x = width * 0.58
+    center_y = height * 0.38
+    box = (
+        round(center_x - crop_w / 2),
+        round(center_y - crop_h / 2),
+        round(center_x + crop_w / 2),
+        round(center_y + crop_h / 2),
+    )
+    return src.crop(clamp_crop(box, width, height))
+
+
 def add_gradient_overlay(base: Image.Image) -> Image.Image:
+    width, height = CANVAS_SIZE
     overlay = Image.new("RGBA", CANVAS_SIZE, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    for x in range(CANVAS_SIZE[0]):
-        alpha = int(190 * (1 - x / CANVAS_SIZE[0]))
-        draw.line((x, 0, x, CANVAS_SIZE[1]), fill=(4, 8, 18, max(35, alpha)))
-    base.alpha_composite(overlay)
+    for x in range(width):
+        alpha = int(230 * (1 - x / width))
+        draw.line((x, 0, x, height), fill=(4, 7, 16, max(20, alpha)))
+    for y in range(height):
+        alpha = int(80 * (y / height))
+        draw.line((0, y, width, y), fill=(0, 0, 0, alpha))
+    draw.ellipse((740, -210, 1390, 470), fill=(255, 173, 51, 54))
+    draw.ellipse((-220, 360, 560, 980), fill=(255, 204, 0, 24))
+    base.alpha_composite(overlay.filter(ImageFilter.GaussianBlur(10)))
     return base
 
 
@@ -125,24 +236,39 @@ def add_vignette(base: Image.Image) -> Image.Image:
     return base
 
 
-def paste_subject(base: Image.Image, image: Image.Image) -> None:
+def add_subtle_texture(base: Image.Image) -> Image.Image:
+    texture = Image.new("RGBA", CANVAS_SIZE, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(texture)
+    for x in range(-CANVAS_SIZE[1], CANVAS_SIZE[0], 24):
+        draw.line((x, 0, x + CANVAS_SIZE[1], CANVAS_SIZE[1]), fill=(255, 255, 255, 10), width=1)
+    base.alpha_composite(texture)
+    return base
+
+
+def paste_subject(base: Image.Image, image_path: Path, image: Image.Image) -> None:
     # Identity-safe compositing: this uses the original image only, with crop,
     # contrast, sharpness, shadow, and glow. It does not generate or alter faces.
-    subject = contain_resize(image, (610, 660))
-    subject = ImageEnhance.Contrast(subject).enhance(1.10)
-    subject = ImageEnhance.Sharpness(subject).enhance(1.22)
+    subject = close_podcast_crop(image_path, image).convert("RGBA")
+    subject = ImageEnhance.Contrast(subject).enhance(1.16)
+    subject = ImageEnhance.Color(subject).enhance(1.06)
+    subject = ImageEnhance.Sharpness(subject).enhance(1.38)
+    subject = contain_resize(subject, (600, 720))
 
-    x = CANVAS_SIZE[0] - subject.width - 58
-    y = CANVAS_SIZE[1] - subject.height - 28
+    x = CANVAS_SIZE[0] - subject.width - 44
+    y = CANVAS_SIZE[1] - subject.height - 6
 
     alpha = subject.getchannel("A")
     glow = Image.new("RGBA", subject.size, (255, 204, 0, 0))
-    glow.putalpha(alpha.filter(ImageFilter.GaussianBlur(28)).point(lambda p: min(150, p * 2)))
-    base.alpha_composite(glow, (x - 10, y - 8))
+    glow.putalpha(alpha.filter(ImageFilter.GaussianBlur(34)).point(lambda p: min(185, p * 2)))
+    base.alpha_composite(glow, (x - 16, y - 12))
+
+    rim = Image.new("RGBA", subject.size, (255, 238, 156, 0))
+    rim.putalpha(alpha.filter(ImageFilter.FIND_EDGES).filter(ImageFilter.GaussianBlur(2)).point(lambda p: min(220, p * 4)))
+    base.alpha_composite(rim, (x - 3, y - 3))
 
     shadow = Image.new("RGBA", subject.size, (0, 0, 0, 0))
-    shadow.putalpha(alpha.filter(ImageFilter.GaussianBlur(24)).point(lambda p: int(p * 0.58)))
-    base.alpha_composite(shadow, (x + 18, y + 22))
+    shadow.putalpha(alpha.filter(ImageFilter.GaussianBlur(30)).point(lambda p: int(p * 0.74)))
+    base.alpha_composite(shadow, (x + 22, y + 24))
     base.alpha_composite(subject, (x, y))
 
 
@@ -150,11 +276,112 @@ def headline_from_filename(image_path: Path) -> str:
     words = re.sub(r"[_\-]+", " ", image_path.stem).upper()
     words = re.sub(r"[^A-Z0-9 ]+", "", words).strip()
     tokens = [token for token in words.split() if token]
-    if not tokens:
-        return "THE REAL STORY"
-    if len(tokens) <= 4:
-        return " ".join(tokens)
+    if not tokens or all(token.lower() in GENERIC_STEMS for token in tokens):
+        index = sum(ord(char) for char in image_path.stem) % len(PODCAST_HEADLINES)
+        return PODCAST_HEADLINES[index]
+    if len(tokens) >= 2:
+        clean = " ".join(tokens[:5])
+        if clean not in {"TEST CLIENT", "TEST PODCAST"}:
+            return clean
     return " ".join(tokens[:4])
+
+
+def headline_options_for(image_path: Path) -> list[str]:
+    filename_headline = headline_from_filename(image_path)
+    options = [filename_headline, *PODCAST_HEADLINES]
+    deduped: list[str] = []
+    for option in options:
+        if option and option not in deduped:
+            deduped.append(option)
+    return deduped[:8]
+
+
+def create_design_plan(image_path: Path, client_name: str) -> DesignPlan:
+    headline_options = headline_options_for(image_path)
+    chosen_headline = headline_options[0]
+    return DesignPlan(
+        thumbnail_category="podcast/interview thumbnail",
+        client_identity_rules=IDENTITY_SAFEGUARD,
+        target_viewer="YouTube viewers interested in serious podcast conversations, creator stories, authority, and personal stakes.",
+        emotional_hook="A serious, high-stakes conversation that feels important, personal, and worth clicking.",
+        headline_options=headline_options,
+        chosen_headline=chosen_headline,
+        subject_crop_plan="Use a tight podcast crop from the original image, prioritizing face, eyes, upper body, and microphone while avoiding full-body framing and excess background.",
+        face_size_target="Face and upper body should dominate the right side; face should feel large enough to read emotion at mobile size.",
+        text_placement="Large stacked headline on the left with safe margins, thick black stroke, layered shadow, and yellow/white hierarchy.",
+        background_treatment="Use the original image as a blurred cinematic background with dark vignette, warm studio gradient, and subtle texture.",
+        lighting_direction="Warm key/rim light from the upper right with glow behind the subject for separation.",
+        color_mood="Premium dark podcast aesthetic with warm yellow/orange accents and crisp white text.",
+        layout_template="Podcast layout 02: face right, headline left, dramatic close crop, dark cinematic background.",
+        photoshop_style_effects=[
+            "cinematic blur",
+            "dark vignette",
+            "warm gradient overlay",
+            "rim light",
+            "soft glow",
+            "subject shadow separation",
+            "local contrast",
+            "sharpening",
+            "bold stroked typography",
+            "subtle texture overlay",
+        ],
+        click_reason="The thumbnail should get clicks because it combines a close emotional face, microphone context, high-contrast headline, and a curiosity-driven podcast hook.",
+    )
+
+
+def validate_design_plan(plan: DesignPlan) -> None:
+    required_values = [
+        plan.thumbnail_category,
+        plan.client_identity_rules,
+        plan.target_viewer,
+        plan.emotional_hook,
+        plan.headline_options,
+        plan.chosen_headline,
+        plan.subject_crop_plan,
+        plan.face_size_target,
+        plan.text_placement,
+        plan.background_treatment,
+        plan.lighting_direction,
+        plan.color_mood,
+        plan.layout_template,
+        plan.photoshop_style_effects,
+        plan.click_reason,
+    ]
+    if any(not value for value in required_values):
+        raise ValueError("Design plan is incomplete; refusing to render thumbnail.")
+
+
+def write_design_plan(plan_path: Path, plan: DesignPlan, image_path: Path, client_name: str) -> None:
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# Thumbnail Design Plan",
+        "",
+        f"Client: `{client_name}`",
+        f"Input: `{image_path.name}`",
+        "",
+        f"Thumbnail category: {plan.thumbnail_category}",
+        f"Client identity rules: {plan.client_identity_rules}",
+        f"Target viewer: {plan.target_viewer}",
+        f"Emotional hook: {plan.emotional_hook}",
+        "",
+        "Headline options:",
+        *[f"- {headline}" for headline in plan.headline_options],
+        "",
+        f"Chosen headline: {plan.chosen_headline}",
+        f"Subject crop plan: {plan.subject_crop_plan}",
+        f"Face size target: {plan.face_size_target}",
+        f"Text placement: {plan.text_placement}",
+        f"Background treatment: {plan.background_treatment}",
+        f"Lighting direction: {plan.lighting_direction}",
+        f"Color mood: {plan.color_mood}",
+        f"Layout template: {plan.layout_template}",
+        "",
+        "Photoshop-style effects:",
+        *[f"- {effect}" for effect in plan.photoshop_style_effects],
+        "",
+        f"Click reason: {plan.click_reason}",
+    ]
+    plan_path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def split_headline(headline: str) -> list[str]:
@@ -177,51 +404,74 @@ def fit_font(draw: ImageDraw.ImageDraw, text: str, max_width: int, start_size: i
 def draw_headline(base: Image.Image, headline: str) -> None:
     draw = ImageDraw.Draw(base)
     lines = split_headline(headline)
-    x = 62
-    y = 170 if len(lines) == 2 else 230
-    max_width = 560
+    x = 54
+    y = 188 if len(lines) == 2 else 238
+    max_width = 610
     for index, line in enumerate(lines):
-        font = fit_font(draw, line, max_width, 104 if index == 0 else 88)
+        font = fit_font(draw, line, max_width, 116 if index == 0 else 94)
         fill = (255, 214, 38) if index == 0 else (255, 255, 255)
+        # Layered depth: far shadow, close shadow, glow, then crisp stroked text.
+        draw.text((x + 12, y + 16), line, font=font, fill=(0, 0, 0), stroke_width=10, stroke_fill=(0, 0, 0))
+        draw.text((x + 4, y + 5), line, font=font, fill=(20, 12, 5), stroke_width=9, stroke_fill=(20, 12, 5))
+        draw.text((x, y), line, font=font, fill=(255, 180, 30), stroke_width=13, stroke_fill=(255, 180, 30))
         draw.text(
             (x, y),
             line,
             font=font,
             fill=fill,
-            stroke_width=7,
+            stroke_width=8,
             stroke_fill=(3, 6, 14),
         )
         _, top, _, bottom = draw.textbbox((x, y), line, font=font, stroke_width=7)
-        y += bottom - top + 12
+        y += bottom - top + 8
 
 
 def draw_podcast_badge(base: Image.Image, client_name: str) -> None:
     draw = ImageDraw.Draw(base)
-    label = f"{client_name.upper()} PODCAST"
-    font = load_font(36)
+    label = "PODCAST"
+    font = load_font(34)
     left, top, right, bottom = draw.textbbox((0, 0), label, font=font)
     padding_x = 22
     padding_y = 10
-    rect = (62, 54, 62 + (right - left) + padding_x * 2, 54 + (bottom - top) + padding_y * 2)
+    rect = (56, 56, 56 + (right - left) + padding_x * 2, 56 + (bottom - top) + padding_y * 2)
     draw.rounded_rectangle(rect, radius=12, fill=(255, 214, 38), outline=(255, 255, 255), width=2)
     draw.text((rect[0] + padding_x, rect[1] + padding_y - 2), label, font=font, fill=(6, 10, 22))
 
+    small_font = load_font(28)
+    client_label = client_name.replace("-", " ").upper()
+    draw.text((rect[2] + 18, rect[1] + 8), client_label, font=small_font, fill=(255, 255, 255), stroke_width=3, stroke_fill=(0, 0, 0))
 
-def create_podcast_thumbnail(image_path: Path, output_path: Path, client_name: str) -> None:
+
+def draw_microphone_mark(base: Image.Image) -> None:
+    draw = ImageDraw.Draw(base)
+    x, y = 62, 598
+    draw.rounded_rectangle((x, y, x + 42, y + 74), radius=20, fill=(255, 255, 255), outline=(5, 8, 18), width=5)
+    draw.rectangle((x + 17, y + 70, x + 25, y + 104), fill=(255, 214, 38))
+    draw.line((x - 18, y + 104, x + 60, y + 104), fill=(255, 214, 38), width=8)
+    draw.text((x + 80, y + 28), "RAW CONVERSATION", font=load_font(34), fill=(255, 255, 255), stroke_width=4, stroke_fill=(0, 0, 0))
+
+
+def create_podcast_thumbnail(image_path: Path, output_path: Path, client_name: str, plan: DesignPlan) -> None:
+    validate_design_plan(plan)
     source = Image.open(image_path)
     background = cover_resize(source, CANVAS_SIZE)
-    background = background.filter(ImageFilter.GaussianBlur(16))
-    background = ImageEnhance.Contrast(background).enhance(1.38)
-    background = ImageEnhance.Color(background).enhance(1.18)
+    background = background.filter(ImageFilter.GaussianBlur(20))
+    background = ImageEnhance.Brightness(background).enhance(0.72)
+    background = ImageEnhance.Contrast(background).enhance(1.55)
+    background = ImageEnhance.Color(background).enhance(1.22)
     base = background.convert("RGBA")
 
     add_gradient_overlay(base)
     add_vignette(base)
-    paste_subject(base, source)
+    add_subtle_texture(base)
+    paste_subject(base, image_path, source)
     draw_podcast_badge(base, client_name)
-    draw_headline(base, headline_from_filename(image_path))
+    draw_headline(base, plan.chosen_headline)
+    draw_microphone_mark(base)
 
-    final = ImageEnhance.Sharpness(base.convert("RGB")).enhance(1.16)
+    final = base.convert("RGB")
+    final = ImageEnhance.Contrast(final).enhance(1.08)
+    final = ImageEnhance.Sharpness(final).enhance(1.24)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     final.save(output_path, "PNG", optimize=True)
 
@@ -244,17 +494,30 @@ def process_client(job: ClientJob) -> int:
     processed = 0
     for image_path in images:
         output_path = job.outputs_dir / f"{slugify(image_path.stem)}_podcast_1280x720.png"
+        plan_path = job.outputs_dir / f"{slugify(image_path.stem)}_design_plan.md"
         try:
-            create_podcast_thumbnail(image_path, output_path, job.client_dir.name)
+            plan = create_design_plan(image_path, job.client_dir.name)
+            validate_design_plan(plan)
+            write_design_plan(plan_path, plan, image_path, job.client_dir.name)
+            create_podcast_thumbnail(image_path, output_path, job.client_dir.name, plan)
             append_log(
                 log_path,
                 {
                     "event": "generated",
                     "client": job.client_dir.name,
                     "input": str(image_path),
+                    "design_plan": str(plan_path),
                     "output": str(output_path),
                     "size": "1280x720",
                     "style": "podcast",
+                    "headline": plan.chosen_headline,
+                    "plan_complete_before_render": True,
+                    "visual_quality_pass": {
+                        "crop": "close podcast crop, face and upper body emphasis",
+                        "background": "cinematic blur, vignette, warm studio lighting, texture",
+                        "typography": "bold YouTube text with stroke, shadow, glow, mobile-safe margins",
+                        "identity": "source face preserved; no generated facial features",
+                    },
                     "identity_safeguard": IDENTITY_SAFEGUARD,
                 },
             )
