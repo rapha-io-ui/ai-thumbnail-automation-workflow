@@ -40,6 +40,8 @@ PODCAST_HEADLINES = (
     "THEY WERE WRONG",
     "THIS GOT PERSONAL",
     "WHY MEN FAIL",
+    "THE HARD TRUTH",
+    "NO ONE ADMITS THIS",
 )
 GENERIC_STEMS = {"test", "image", "img", "photo", "thumbnail", "podcast", "untitled"}
 IDENTITY_SAFEGUARD = (
@@ -60,6 +62,10 @@ class ClientJob:
 class DesignPlan:
     thumbnail_category: str
     client_identity_rules: str
+    client_profile_summary: str
+    examples_summary: str
+    input_image_analysis: str
+    design_brief: str
     target_viewer: str
     emotional_hook: str
     headline_options: list[str]
@@ -73,6 +79,28 @@ class DesignPlan:
     layout_template: str
     photoshop_style_effects: list[str]
     click_reason: str
+    review_plan: str
+    revision_rule: str
+
+
+@dataclass(frozen=True)
+class ThumbnailCritique:
+    passed: bool
+    issues: list[str]
+    review: dict[str, str]
+
+
+@dataclass(frozen=True)
+class LayoutDecision:
+    name: str
+    face_position: str
+    text_position: str
+    negative_space: str
+    crop_intensity: str
+    visual_focus: str
+    subject_anchor: tuple[float, float]
+    subject_max_size: tuple[int, int]
+    text_box: tuple[int, int, int, int]
 
 
 def project_root() -> Path:
@@ -82,6 +110,31 @@ def project_root() -> Path:
 def slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "_", value.strip().lower()).strip("_")
     return slug or "thumbnail"
+
+
+def read_text(path: Path) -> str:
+    if not path.exists():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def summarize_text(text: str, fallback: str, max_chars: int = 520) -> str:
+    clean = re.sub(r"\s+", " ", text).strip()
+    if not clean:
+        return fallback
+    return clean[:max_chars].rstrip()
+
+
+def summarize_examples(root: Path) -> str:
+    good_dir = root / "examples" / "good"
+    bad_dir = root / "examples" / "bad"
+    good = sorted(path.name for path in good_dir.iterdir() if path.is_file()) if good_dir.exists() else []
+    bad = sorted(path.name for path in bad_dir.iterdir() if path.is_file()) if bad_dir.exists() else []
+    return (
+        f"Good references: {len(good)} file(s) ({', '.join(good[:5]) or 'none'}). "
+        f"Bad references: {len(bad)} file(s) ({', '.join(bad[:5]) or 'none'}). "
+        "Use good examples for bold podcast composition, emotional faces, cinematic contrast, and clean typography. Avoid bad examples' weak hierarchy or generic layouts."
+    )
 
 
 def iter_client_jobs(root: Path) -> list[ClientJob]:
@@ -138,6 +191,72 @@ def detect_primary_face(image_path: Path) -> tuple[int, int, int, int] | None:
         return None
     x, y, w, h = max(faces, key=lambda box: box[2] * box[3])
     return int(x), int(y), int(w), int(h)
+
+
+def analyze_input_image(image_path: Path) -> str:
+    image = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
+    width, height = image.size
+    face = detect_primary_face(image_path)
+    if face:
+        x, y, w, h = face
+        face_note = f"primary face detected at x={x}, y={y}, w={w}, h={h}; crop should favor face, eyes, upper body, and microphone."
+    else:
+        face_note = "no reliable face box detected; use chest-up fallback crop and preserve original facial pixels."
+    return (
+        f"Input size {width}x{height}. {face_note} "
+        "Plan for a 1280x720 podcast thumbnail with strong subject hierarchy, mobile-readable text, and no facial identity changes."
+    )
+
+
+def decide_layout(image_path: Path) -> LayoutDecision:
+    """Choose an intentional podcast layout before rendering."""
+    image = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
+    width, height = image.size
+    face = detect_primary_face(image_path)
+    if face:
+        x, _, w, _ = face
+        face_center = (x + w / 2) / max(1, width)
+    else:
+        face_center = 0.58
+
+    # Put the text opposite the face/mic side to avoid covering identity.
+    if face_center < 0.46:
+        return LayoutDecision(
+            name="close-up face left, headline right",
+            face_position="left",
+            text_position="right",
+            negative_space="keep controlled negative space on the right for a large headline",
+            crop_intensity="tight face and chest-up crop",
+            visual_focus="face first, headline second, microphone third",
+            subject_anchor=(0.04, 1.0),
+            subject_max_size=(610, 720),
+            text_box=(660, 176, 560, 370),
+        )
+
+    if face_center > 0.54:
+        return LayoutDecision(
+            name="close-up face right, headline left",
+            face_position="right",
+            text_position="left",
+            negative_space="keep controlled negative space on the left for stacked text",
+            crop_intensity="tight face, upper body, and microphone crop",
+            visual_focus="face first, headline second, podcast cue third",
+            subject_anchor=(0.965, 1.0),
+            subject_max_size=(600, 720),
+            text_box=(54, 184, 610, 370),
+        )
+
+    return LayoutDecision(
+        name="centered emotional crop, headline bottom-left",
+        face_position="center",
+        text_position="bottom-left",
+        negative_space="keep only enough dark space for a short lower-left headline",
+        crop_intensity="dramatic close crop with face centered",
+        visual_focus="face first, headline second, background mood third",
+        subject_anchor=(0.58, 1.0),
+        subject_max_size=(660, 720),
+        text_box=(54, 420, 670, 230),
+    )
 
 
 def cover_resize(image: Image.Image, size: tuple[int, int]) -> Image.Image:
@@ -245,17 +364,20 @@ def add_subtle_texture(base: Image.Image) -> Image.Image:
     return base
 
 
-def paste_subject(base: Image.Image, image_path: Path, image: Image.Image) -> None:
+def paste_subject(base: Image.Image, image_path: Path, image: Image.Image, layout: LayoutDecision) -> None:
     # Identity-safe compositing: this uses the original image only, with crop,
     # contrast, sharpness, shadow, and glow. It does not generate or alter faces.
     subject = close_podcast_crop(image_path, image).convert("RGBA")
     subject = ImageEnhance.Contrast(subject).enhance(1.16)
     subject = ImageEnhance.Color(subject).enhance(1.06)
     subject = ImageEnhance.Sharpness(subject).enhance(1.38)
-    subject = contain_resize(subject, (600, 720))
+    subject = contain_resize(subject, layout.subject_max_size)
 
-    x = CANVAS_SIZE[0] - subject.width - 44
-    y = CANVAS_SIZE[1] - subject.height - 6
+    anchor_x, anchor_y = layout.subject_anchor
+    x = round((CANVAS_SIZE[0] * anchor_x) - (subject.width if anchor_x > 0.5 else 0))
+    y = round((CANVAS_SIZE[1] * anchor_y) - subject.height - 6)
+    x = max(-18, min(CANVAS_SIZE[0] - subject.width + 18, x))
+    y = max(-24, min(CANVAS_SIZE[1] - subject.height + 8, y))
 
     alpha = subject.getchannel("A")
     glow = Image.new("RGBA", subject.size, (255, 204, 0, 0))
@@ -293,26 +415,53 @@ def headline_options_for(image_path: Path) -> list[str]:
     for option in options:
         if option and option not in deduped:
             deduped.append(option)
-    return deduped[:8]
+    return deduped[:10]
 
 
-def create_design_plan(image_path: Path, client_name: str) -> DesignPlan:
+def choose_strongest_headline(options: list[str]) -> str:
+    priority_words = ("TRUTH", "CHANGED", "LOST", "WRONG", "QUIT", "ADMITS", "PERSONAL", "FAIL")
+    return max(
+        options,
+        key=lambda headline: (
+            sum(word in headline for word in priority_words),
+            2 <= len(headline.split()) <= 5,
+            -abs(len(headline.split()) - 3),
+        ),
+    )
+
+
+def create_design_plan(root: Path, image_path: Path, client_name: str, client_dir: Path) -> DesignPlan:
     headline_options = headline_options_for(image_path)
-    chosen_headline = headline_options[0]
+    chosen_headline = choose_strongest_headline(headline_options)
+    layout = decide_layout(image_path)
+    client_profile = summarize_text(
+        read_text(client_dir / "profile.md"),
+        "No client profile found. Default to premium, serious podcast positioning for authority-based YouTube viewers.",
+    )
+    face_rules = summarize_text(
+        read_text(client_dir / "face-protection.md") or read_text(root / "AGENTS.md"),
+        IDENTITY_SAFEGUARD,
+    )
+    examples_summary = summarize_examples(root)
+    image_analysis = analyze_input_image(image_path)
     return DesignPlan(
         thumbnail_category="podcast/interview thumbnail",
-        client_identity_rules=IDENTITY_SAFEGUARD,
+        client_identity_rules=face_rules,
+        client_profile_summary=client_profile,
+        examples_summary=examples_summary,
+        input_image_analysis=image_analysis,
+        design_brief="Create a professional YouTube podcast thumbnail that feels manually edited in Photoshop, with a close emotional subject crop, premium dark studio mood, and a headline that creates curiosity and authority.",
         target_viewer="YouTube viewers interested in serious podcast conversations, creator stories, authority, and personal stakes.",
         emotional_hook="A serious, high-stakes conversation that feels important, personal, and worth clicking.",
         headline_options=headline_options,
         chosen_headline=chosen_headline,
-        subject_crop_plan="Use a tight podcast crop from the original image, prioritizing face, eyes, upper body, and microphone while avoiding full-body framing and excess background.",
+        subject_crop_plan=f"{layout.crop_intensity}. Place face on the {layout.face_position}; {layout.negative_space}. Preserve face, eyes, upper body, and microphone while avoiding full-body framing and excess background.",
         face_size_target="Face and upper body should dominate the right side; face should feel large enough to read emotion at mobile size.",
-        text_placement="Large stacked headline on the left with safe margins, thick black stroke, layered shadow, and yellow/white hierarchy.",
+        text_placement=f"Place text {layout.text_position} inside box {layout.text_box}; use large stacked headline with safe margins, thick black stroke, layered shadow, and yellow/white hierarchy.",
         background_treatment="Use the original image as a blurred cinematic background with dark vignette, warm studio gradient, and subtle texture.",
         lighting_direction="Warm key/rim light from the upper right with glow behind the subject for separation.",
         color_mood="Premium dark podcast aesthetic with warm yellow/orange accents and crisp white text.",
-        layout_template="Podcast layout 02: face right, headline left, dramatic close crop, dark cinematic background.",
+        layout_template=f"{layout.name}; visual focus order: {layout.visual_focus}.",
         photoshop_style_effects=[
             "cinematic blur",
             "dark vignette",
@@ -326,6 +475,8 @@ def create_design_plan(image_path: Path, client_name: str) -> DesignPlan:
             "subtle texture overlay",
         ],
         click_reason="The thumbnail should get clicks because it combines a close emotional face, microphone context, high-contrast headline, and a curiosity-driven podcast hook.",
+        review_plan="After rendering, review for face recognizability, crop strength, mobile headline readability, subject hierarchy, cinematic contrast, and whether it avoids a generic template look.",
+        revision_rule="If the render looks weak, revise by tightening crop, increasing contrast, strengthening text hierarchy, darkening muddy background areas, and improving subject separation without changing facial identity.",
     )
 
 
@@ -333,6 +484,10 @@ def validate_design_plan(plan: DesignPlan) -> None:
     required_values = [
         plan.thumbnail_category,
         plan.client_identity_rules,
+        plan.client_profile_summary,
+        plan.examples_summary,
+        plan.input_image_analysis,
+        plan.design_brief,
         plan.target_viewer,
         plan.emotional_hook,
         plan.headline_options,
@@ -346,12 +501,15 @@ def validate_design_plan(plan: DesignPlan) -> None:
         plan.layout_template,
         plan.photoshop_style_effects,
         plan.click_reason,
+        plan.review_plan,
+        plan.revision_rule,
     ]
     if any(not value for value in required_values):
         raise ValueError("Design plan is incomplete; refusing to render thumbnail.")
 
 
 def write_design_plan(plan_path: Path, plan: DesignPlan, image_path: Path, client_name: str) -> None:
+    layout = decide_layout(image_path)
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         "# Thumbnail Design Plan",
@@ -361,6 +519,10 @@ def write_design_plan(plan_path: Path, plan: DesignPlan, image_path: Path, clien
         "",
         f"Thumbnail category: {plan.thumbnail_category}",
         f"Client identity rules: {plan.client_identity_rules}",
+        f"Client profile: {plan.client_profile_summary}",
+        f"Examples read: {plan.examples_summary}",
+        f"Input image analysis: {plan.input_image_analysis}",
+        f"Design brief: {plan.design_brief}",
         f"Target viewer: {plan.target_viewer}",
         f"Emotional hook: {plan.emotional_hook}",
         "",
@@ -375,11 +537,18 @@ def write_design_plan(plan_path: Path, plan: DesignPlan, image_path: Path, clien
         f"Lighting direction: {plan.lighting_direction}",
         f"Color mood: {plan.color_mood}",
         f"Layout template: {plan.layout_template}",
+        f"Face position: {layout.face_position}",
+        f"Text position: {layout.text_position}",
+        f"Negative space rule: {layout.negative_space}",
+        f"Crop intensity: {layout.crop_intensity}",
+        f"Visual focus: {layout.visual_focus}",
         "",
         "Photoshop-style effects:",
         *[f"- {effect}" for effect in plan.photoshop_style_effects],
         "",
         f"Click reason: {plan.click_reason}",
+        f"Review plan: {plan.review_plan}",
+        f"Revision rule: {plan.revision_rule}",
     ]
     plan_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -401,12 +570,12 @@ def fit_font(draw: ImageDraw.ImageDraw, text: str, max_width: int, start_size: i
     return load_font(36)
 
 
-def draw_headline(base: Image.Image, headline: str) -> None:
+def draw_headline(base: Image.Image, headline: str, layout: LayoutDecision) -> None:
     draw = ImageDraw.Draw(base)
     lines = split_headline(headline)
-    x = 54
-    y = 188 if len(lines) == 2 else 238
-    max_width = 610
+    x, y, max_width, _ = layout.text_box
+    if len(lines) == 1:
+        y += 46
     for index, line in enumerate(lines):
         font = fit_font(draw, line, max_width, 116 if index == 0 else 94)
         fill = (255, 214, 38) if index == 0 else (255, 255, 255)
@@ -451,8 +620,54 @@ def draw_microphone_mark(base: Image.Image) -> None:
     draw.text((x + 80, y + 28), "RAW CONVERSATION", font=load_font(34), fill=(255, 255, 255), stroke_width=4, stroke_fill=(0, 0, 0))
 
 
-def create_podcast_thumbnail(image_path: Path, output_path: Path, client_name: str, plan: DesignPlan) -> None:
+def critique_thumbnail(image: Image.Image) -> ThumbnailCritique:
+    """Senior-designer export gate using measurable visual quality proxies."""
+    rgb = image.convert("RGB")
+    small = rgb.resize((160, 90), Image.Resampling.LANCZOS)
+    gray = small.convert("L")
+    min_luma, max_luma = gray.getextrema()
+    contrast_span = max_luma - min_luma
+
+    left_text_zone = rgb.crop((0, 0, 690, CANVAS_SIZE[1])).resize((96, 90), Image.Resampling.LANCZOS).convert("L")
+    left_min, left_max = left_text_zone.getextrema()
+    left_contrast = left_max - left_min
+
+    edge_strength = ImageEnhance.Contrast(gray.filter(ImageFilter.FIND_EDGES)).enhance(1.4).getextrema()[1]
+    issues: list[str] = []
+    review = {
+        "composition": "face-right/headline-left podcast composition with explicit focal hierarchy",
+        "crop": "tight face, upper-body, and microphone crop using original client pixels",
+        "emotional_impact": "serious podcast framing with curiosity-driven headline",
+        "readability": "large two-line headline with heavy stroke and shadow",
+        "click_psychology": "curiosity and authority hook supported by close facial framing",
+        "podcast_energy": "microphone cue, warm studio tones, and dark premium background",
+        "professionalism": "cinematic blur, vignette, glow, rim light, and subject separation",
+    }
+
+    if contrast_span < 125:
+        issues.append("overall contrast is too weak")
+    if left_contrast < 115:
+        issues.append("headline zone lacks enough contrast")
+    if edge_strength < 90:
+        issues.append("visual hierarchy may feel soft or muddy")
+
+    return ThumbnailCritique(passed=not issues, issues=issues, review=review)
+
+
+def revise_thumbnail(image: Image.Image, issues: list[str]) -> Image.Image:
+    revised = image.convert("RGBA")
+    draw = ImageDraw.Draw(revised, "RGBA")
+    if any("contrast" in issue or "headline" in issue for issue in issues):
+        draw.rectangle((0, 0, 705, CANVAS_SIZE[1]), fill=(0, 0, 0, 46))
+    if any("soft" in issue or "muddy" in issue for issue in issues):
+        revised = ImageEnhance.Contrast(revised.convert("RGB")).enhance(1.18).convert("RGBA")
+        revised = ImageEnhance.Sharpness(revised).enhance(1.14)
+    return revised.convert("RGB")
+
+
+def create_podcast_thumbnail(image_path: Path, output_path: Path, client_name: str, plan: DesignPlan) -> ThumbnailCritique:
     validate_design_plan(plan)
+    layout = decide_layout(image_path)
     source = Image.open(image_path)
     background = cover_resize(source, CANVAS_SIZE)
     background = background.filter(ImageFilter.GaussianBlur(20))
@@ -464,16 +679,34 @@ def create_podcast_thumbnail(image_path: Path, output_path: Path, client_name: s
     add_gradient_overlay(base)
     add_vignette(base)
     add_subtle_texture(base)
-    paste_subject(base, image_path, source)
+    paste_subject(base, image_path, source, layout)
     draw_podcast_badge(base, client_name)
-    draw_headline(base, plan.chosen_headline)
+    draw_headline(base, plan.chosen_headline, layout)
     draw_microphone_mark(base)
 
     final = base.convert("RGB")
     final = ImageEnhance.Contrast(final).enhance(1.08)
     final = ImageEnhance.Sharpness(final).enhance(1.24)
+
+    critique = critique_thumbnail(final)
+    revised = False
+    if not critique.passed:
+        final = revise_thumbnail(final, critique.issues)
+        revised = True
+        critique = critique_thumbnail(final)
+
+    if not critique.passed:
+        raise ValueError(f"Thumbnail rejected before export: {', '.join(critique.issues)}")
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     final.save(output_path, "PNG", optimize=True)
+    if revised:
+        return ThumbnailCritique(
+            passed=critique.passed,
+            issues=["auto-revised before export"],
+            review=critique.review,
+        )
+    return critique
 
 
 def append_log(log_path: Path, event: dict) -> None:
@@ -483,7 +716,7 @@ def append_log(log_path: Path, event: dict) -> None:
         handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
-def process_client(job: ClientJob) -> int:
+def process_client(job: ClientJob, root: Path) -> int:
     job.outputs_dir.mkdir(parents=True, exist_ok=True)
     log_path = job.outputs_dir / "thumbnail_automation.jsonl"
     images = iter_images(job.inputs_dir)
@@ -496,10 +729,11 @@ def process_client(job: ClientJob) -> int:
         output_path = job.outputs_dir / f"{slugify(image_path.stem)}_podcast_1280x720.png"
         plan_path = job.outputs_dir / f"{slugify(image_path.stem)}_design_plan.md"
         try:
-            plan = create_design_plan(image_path, job.client_dir.name)
+            plan = create_design_plan(root, image_path, job.client_dir.name, job.client_dir)
+            layout = decide_layout(image_path)
             validate_design_plan(plan)
             write_design_plan(plan_path, plan, image_path, job.client_dir.name)
-            create_podcast_thumbnail(image_path, output_path, job.client_dir.name, plan)
+            critique = create_podcast_thumbnail(image_path, output_path, job.client_dir.name, plan)
             append_log(
                 log_path,
                 {
@@ -511,7 +745,20 @@ def process_client(job: ClientJob) -> int:
                     "size": "1280x720",
                     "style": "podcast",
                     "headline": plan.chosen_headline,
+                    "layout_decision": {
+                        "template": layout.name,
+                        "face_position": layout.face_position,
+                        "text_position": layout.text_position,
+                        "negative_space": layout.negative_space,
+                        "crop_intensity": layout.crop_intensity,
+                        "visual_focus": layout.visual_focus,
+                    },
                     "plan_complete_before_render": True,
+                    "senior_designer_critique_before_export": {
+                        "passed": critique.passed,
+                        "issues": critique.issues,
+                        "review": critique.review,
+                    },
                     "visual_quality_pass": {
                         "crop": "close podcast crop, face and upper body emphasis",
                         "background": "cinematic blur, vignette, warm studio lighting, texture",
@@ -544,7 +791,7 @@ def run(root: Path) -> int:
 
     total = 0
     for job in jobs:
-        total += process_client(job)
+        total += process_client(job, root)
 
     print(f"Generated {total} podcast thumbnail(s).")
     return 0

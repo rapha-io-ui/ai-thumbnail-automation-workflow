@@ -7,27 +7,28 @@ Read:
 - /prompts
 
 Process:
-1. Read all images from /inputs
-2. Generate concepts, emotional hooks, visual directions, and click psychology ideas
-3. Analyze image quality
-4. Apply client identity safeguards before any generation or enhancement
-5. Choose best crop
-6. Separate subject from background without changing facial identity
-7. Create cinematic YouTube thumbnail
-8. Create 5 PNG thumbnail variations:
-   - Bold version
-   - Clean version
-   - Curiosity version
-   - Authority version
-   - Cinematic version
-9. Apply Photoshop-style effects without altering the client's face
-10. Keep thumbnails mobile readable
-11. Export PNG files to /outputs
-12. Review thumbnails using thumbnail-critic.md
-13. Generate improved variants
+1. Read client profile
+2. Read face protection rules
+3. Read good/bad examples
+4. Analyze the input image
+5. Create a design brief
+6. Generate 10 headline options
+7. Choose the strongest headline
+8. Select a layout template
+9. Create a crop/composition plan
+10. Create a background treatment plan
+11. Create a text styling plan
+12. Create an effects plan
+13. Only then render the thumbnail
+14. Review the generated thumbnail
+15. Revise if it looks weak
+16. Export final result
 
 Output:
 Save all thumbnails in /outputs.
 
 Identity rule:
 The system may improve lighting, sharpness, background, text, glow, contrast, crop, and layout, but it must not alter facial identity or make the client look like another person.
+
+Creative goal:
+Make professional YouTube podcast thumbnails, not generic template thumbnails. Prioritize creative decision quality over automation speed.
